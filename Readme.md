@@ -48,7 +48,7 @@ It will fetch the file name and size automatically.
 
 ### Step 3: Solve the Captcha
 
-If you don't have enough cached tokens, the minter will start. An image will pop up on your screen. Type the text you see in the terminal and press Enter. You might need to do this 2-3 times. This generates the download keys.
+If you don't have enough cached tokens, the minter will start. An image will pop up on your screen. Type the text you see in the terminal and press Enter. The app stops after at most three authorization rounds. Legacy official CAPTCHA image URLs are upgraded to HTTPS; TLS checks remain enabled. Token-request failures are classified without printing the raw response, keys or download URLs. If the service denies access or rate-limits the request, respect its restrictions. The live download flow is not verified.
 
 ### Step 4: Watch It Download
 

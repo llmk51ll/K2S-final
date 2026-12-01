@@ -5,7 +5,7 @@ import json
 import os
 import subprocess
 import platform
-from security import valid_service_url
+from security import valid_service_url, secure_captcha_url, safe_api_diagnostic
 from io import BytesIO
 from PIL import Image
 
@@ -16,6 +16,7 @@ COOLDOWN_FILE = os.path.join(_DATA_DIR, "minter_cooldowns.json")
 
 K2S_DOMAIN = "k2s.cc"
 K2S_API = f"https://{K2S_DOMAIN}/api/v2"
+MAX_CAPTCHA_ROUNDS = 3
 
 API_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -53,8 +54,11 @@ class Minter:
 
             print(f"[Minter] Found {len(cached)} cached tokens. Minting {self.total_to_mint - len(cached)} more...")
 
+        rounds = 0
         try:
-            while len(self.tokens) < self.total_to_mint:
+            while len(self.tokens) < self.total_to_mint and rounds < MAX_CAPTCHA_ROUNDS:
+                rounds += 1
+                print(f"[Minter] Authorization round {rounds}/{MAX_CAPTCHA_ROUNDS}")
 
                 # ── PHASE 1: CAPTCHA (retry 3x for hiccups) ──
                 captcha_data = None
@@ -71,7 +75,9 @@ class Minter:
                     break
 
                 self.status = "Showing captcha..."
-                self._open_image(captcha_data['url'])
+                if not self._open_image(captcha_data['url']):
+                    self.status = "Failed: CAPTCHA image could not be opened securely."
+                    break
 
                 captcha_answer = input("\n> Enter captcha: ")
 
@@ -115,7 +121,9 @@ class Minter:
                         if not captcha_retried:
                             captcha_retried = True
                             print(f"[Minter] Invalid captcha. One retry with same challenge.")
-                            self._open_image(captcha_data['url'])
+                            if not self._open_image(captcha_data['url']):
+                                self.status = "Failed: CAPTCHA image could not be opened securely."
+                                break
                             captcha_answer = input("\n> Enter captcha again: ")
                             continue
                         else:
@@ -164,7 +172,7 @@ class Minter:
                             self.engine.release_proxy(used_proxy_id)
                         else:
                             self.engine.report_drop(used_proxy_id)
-                            print("\n[Minter] Proxy died or key expired during minting. Will get new captcha/proxy.")
+                            print("\n[Minter] Token request failed; see the redacted diagnostics above.")
                             break
 
                     else:
@@ -183,8 +191,13 @@ class Minter:
                     print(f"\n[Minter] Exhausted proxy attempts. Proceeding with {len(self.tokens)} tokens.")
                     break
 
-            self.status = "Complete"
-            print(f"\n[Minter] Successfully minted {len(self.tokens)} tokens!")
+            if len(self.tokens) >= self.total_to_mint:
+                self.status = "Complete"
+            elif rounds >= MAX_CAPTCHA_ROUNDS:
+                self.status = "Stopped: authorization round limit reached"
+            elif not self.status.startswith("Failed"):
+                self.status = "Stopped: authorization incomplete"
+            print(f"\n[Minter] {self.status}. Valid tokens obtained: {len(self.tokens)}.")
             return len(self.tokens)
 
         finally:
@@ -311,9 +324,13 @@ class Minter:
                               headers=API_HEADERS)
             if r.status_code == 200:
                 d = r.json()
-                return {'challenge': d.get('challenge'), 'url': d.get('captcha_url')}
+                if isinstance(d, dict) and d.get("challenge") and d.get("captcha_url"):
+                    return {'challenge': d.get('challenge'), 'url': d.get('captcha_url')}
+                print("[Minter] CAPTCHA response missing expected fields")
+            else:
+                print(f"[Minter] CAPTCHA request returned HTTP {r.status_code}")
         except Exception as e:
-            print(f"[Minter] Captcha fetch error (Home IP): {e}")
+            print(f"[Minter] CAPTCHA fetch failed: {type(e).__name__}")
         return None
 
     def _submit_captcha(self, proxy_dict, challenge, answer, file_id):
@@ -331,6 +348,9 @@ class Minter:
                 d = r.json()
             except:
                 return None, None, False, f"Rejected (HTTP {r.status_code})"
+
+            if r.status_code != 200 or not isinstance(d, dict):
+                return None, None, False, safe_api_diagnostic(r.status_code, d)
 
             # ── SUCCESS ──
             if d.get('status') == 'success':
@@ -353,22 +373,23 @@ class Minter:
 
             # ── ERROR ──
             if d.get('status') == 'error':
-                message = d.get('message', '').lower()
+                raw_message = d.get("message")
+                message = raw_message.lower() if isinstance(raw_message, str) else ""
                 # Invalid captcha (wrong answer OR expired)
                 if 'invalid captcha' in message:
                     return None, None, True, "Invalid captcha"
                 # Captcha/challenge related (expired, used, etc)
                 if 'captcha' in message or 'challenge' in message:
-                    return None, None, True, f"Captcha Issue: {d.get('message')}"
+                    return None, None, True, "API rejected CAPTCHA or challenge"
                 # Rate limit / cooldown
                 if 'wait' in message or 'limit' in message or 'cooldown' in message:
                     return None, None, False, "RATE_LIMITED"
                 # IP blocked / banned / geo
                 if 'block' in message or 'ban' in message or 'geo' in message:
                     return None, None, False, "BANNED"
-                return None, None, False, f"API Error: {d.get('message')}"
+                return None, None, False, safe_api_diagnostic(r.status_code, d)
 
-            return None, None, False, f"Unknown response (HTTP {r.status_code})"
+            return None, None, False, safe_api_diagnostic(r.status_code, d)
 
         except requests.exceptions.SSLError:
             return None, None, False, "SSL Error"
@@ -381,6 +402,14 @@ class Minter:
 
     def _generate_tokens(self, proxy_dict, file_id, free_download_key):
         proxy_dead = threading.Event()
+        seen = set()
+        diagnostic_lock = threading.Lock()
+
+        def report(reason):
+            with diagnostic_lock:
+                if reason not in seen:
+                    seen.add(reason)
+                    print(f"\n[Minter] Token request: {reason}", flush=True)
 
         def mint_worker():
             while not proxy_dead.is_set():
@@ -393,7 +422,14 @@ class Minter:
                         r = requests.post(f"{K2S_API}/getUrl", json=payload, proxies=proxy_dict,
                                           timeout=10, verify=True, allow_redirects=False, headers=API_HEADERS)
                         if r.status_code == 200:
-                            d = r.json()
+                            try:
+                                d = r.json()
+                            except ValueError:
+                                report("Non-JSON HTTP 200 response")
+                                continue
+                            if not isinstance(d, dict):
+                                report("Invalid JSON response structure")
+                                continue
                             url = d.get('url')
                             if valid_service_url(url):
                                 with self._lock:
@@ -410,11 +446,25 @@ class Minter:
                                         self._save_cache()
                                 success = True
                                 break
-                            elif d.get('status') == 'error' and 'key' in d.get('message', '').lower():
+                            else:
+                                reason = safe_api_diagnostic(r.status_code, d)
+                                report(reason)
+                                if reason in ("API rejected download key", "API rate limit or waiting requirement", "API denied or unavailable"):
+                                    proxy_dead.set()
+                                    return
+                        else:
+                            report(f"HTTP {r.status_code}")
+                            if r.status_code in (401, 403, 429):
                                 proxy_dead.set()
                                 return
-                    except Exception:
-                        pass
+                    except requests.exceptions.SSLError:
+                        report("TLS certificate verification failed")
+                    except requests.exceptions.Timeout:
+                        report("Network timeout")
+                    except requests.exceptions.ConnectionError:
+                        report("Network connection failed")
+                    except Exception as e:
+                        report(f"Unexpected failure: {type(e).__name__}")
                 if not success:
                     proxy_dead.set()
                     return
@@ -440,8 +490,7 @@ class Minter:
         try:
             os.makedirs(_DATA_DIR, exist_ok=True)
             filepath = os.path.join(_DATA_DIR, "captcha.jpeg")
-            if not valid_service_url(url):
-                raise ValueError("Unexpected CAPTCHA host")
+            url = secure_captcha_url(url)
             with requests.get(url, timeout=10, verify=True, allow_redirects=False, stream=True) as r:
                 if r.status_code != 200:
                     raise ValueError("CAPTCHA request failed")
@@ -460,5 +509,7 @@ class Minter:
                 subprocess.call(['open', filepath])
             else:
                 subprocess.call(['xdg-open', filepath])
+            return True
         except Exception as e:
-            print(f"[Minter] Could not auto-open image: {e}. URL: {url}")
+            print(f"[Minter] Could not auto-open CAPTCHA securely: {type(e).__name__}")
+            return False
