@@ -4,7 +4,7 @@ import ipaddress
 import os
 import re
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 HOSTS = ("k2s.cc", "keep2share.cc")
@@ -20,6 +20,48 @@ def valid_service_url(value):
                 and any(host == d or host.endswith("." + d) for d in HOSTS))
     except ValueError:
         return False
+
+def secure_captcha_url(value):
+    """Accept only the known official CAPTCHA endpoint; never fetch over HTTP."""
+    if not isinstance(value, str) or any(ord(c) < 33 or ord(c) == 127 for c in value) or "\\" in value:
+        raise ValueError("Invalid CAPTCHA URL")
+    try:
+        u = urlsplit(value)
+        if (u.scheme not in ("http", "https") or u.hostname != "k2s.cc"
+                or u.username is not None or u.password is not None or u.port is not None
+                or u.path != "/api/v2/captcha.html" or u.fragment):
+            raise ValueError("Unexpected CAPTCHA endpoint")
+        result = urlunsplit(("https", "k2s.cc", u.path, u.query, ""))
+        if not valid_service_url(result):
+            raise ValueError("Invalid CAPTCHA URL")
+        return result
+    except ValueError:
+        raise ValueError("Unexpected CAPTCHA endpoint") from None
+
+def safe_api_diagnostic(status_code, data):
+    """Classify failures without exposing keys, URLs, IDs or server text."""
+    if status_code != 200:
+        return f"HTTP {status_code}"
+    if not isinstance(data, dict):
+        return "Invalid JSON response structure"
+    url = data.get("url")
+    if url is not None and not valid_service_url(url):
+        if isinstance(url, str) and url.startswith("http://"):
+            return "Download URL rejected: insecure HTTP"
+        return "Download URL rejected: outside HTTPS allowlist or malformed"
+    if data.get("status") == "error":
+        raw = data.get("message")
+        message = raw.lower() if isinstance(raw, str) else ""
+        if "key" in message:
+            return "API rejected download key"
+        if any(x in message for x in ("rate", "limit", "wait", "cooldown")):
+            return "API rate limit or waiting requirement"
+        if any(x in message for x in ("ban", "block", "denied", "not available")):
+            return "API denied or unavailable"
+        if "captcha" in message or "challenge" in message:
+            return "API rejected CAPTCHA or challenge"
+        return "API error (details redacted)"
+    return "HTTP 200 without a usable download URL"
 
 def valid_proxy_url(value):
     try:
