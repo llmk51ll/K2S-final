@@ -3,7 +3,6 @@ import os
 import time
 import json
 import requests
-import urllib3
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
@@ -12,10 +11,9 @@ from minter import Minter
 from state_manager import StateManager
 from download_engine import DownloadEngine
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data")
-TOKEN_CACHE_FILE = os.path.join(DATA_DIR, "tokens.json")
+TOKEN_CACHE_FILE = os.path.join(DATA_DIR, "tokens-v2.json")
 CHUNK_SIZE = 5 * 1024 * 1024  # 5MB
 
 
@@ -171,7 +169,7 @@ if __name__ == "__main__":
 
     # Setup state manager
     state = StateManager()
-    if state.load_state(file_name):
+    if state.load_state(file_name, file_id, file_size):
         completed, total = state.get_progress_chunks()
         print(f"  State: Resuming from {completed}/{total} chunks")
     else:
@@ -211,7 +209,7 @@ if __name__ == "__main__":
         print(format_dashboard(dl, proxy_engine, start_time))
         sys.stdout.flush()
 
-        if state.is_download_complete():
+        if dl.finalized:
             elapsed = time.time() - start_time
             print(f"\n  Download complete! File: {file_name}  |  Time: {format_time(elapsed)}")
         else:

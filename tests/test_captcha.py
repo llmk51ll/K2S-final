@@ -2,10 +2,8 @@ import requests
 import os
 import subprocess
 import platform
-import urllib3
 import concurrent.futures
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 K2S_API = "https://k2s.cc/api/v2"
 API_HEADERS = {
@@ -35,7 +33,7 @@ def find_working_proxy():
                 "https://k2s.cc",
                 proxies={"http": proxy_url, "https": proxy_url},
                 timeout=5,
-                verify=False,
+                verify=True,
                 headers=API_HEADERS
             )
             if r.status_code in (200, 301, 302):
@@ -106,7 +104,7 @@ if __name__ == "__main__":
 
     try:
         r = requests.post(f"{K2S_API}/getUrl", json=payload, proxies=proxy_dict, timeout=15,
-                          verify=False, headers=API_HEADERS)
+                          verify=True, headers=API_HEADERS)
         print(f"    Status: {r.status_code}")
         print(f"    Headers: {dict(r.headers)}")
         try:

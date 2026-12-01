@@ -19,11 +19,20 @@ This is open source. No limits. Use it, share it, dismantle it, add to it, subtr
 - An internet connection.
 - A K2S file link (e.g., `https://k2s.cc/file/4d0c302353422`).
 
-### Step 1: Start the Downloader
+### Step 1: Install explicitly and start (Python 3.10+ recommended)
+
+Use an isolated VM if possible. Never disable TLS verification or use administrator privileges. Public proxies remain untrusted. Only download files you are entitled to access, within the service's rules.
 
 ```
+python -m venv .venv
+```
+Activate the virtual environment for your OS, then:
+
+```
+python -m pip install -r requirements.txt
 python main.py
 ```
+The app never installs packages automatically. Dependencies have bounded ranges, not a fully hashed lockfile. For an offline check run `python -m unittest discover -s tests -p test_security.py`.
 
 That's it. The downloader scrapes proxies, validates them, and starts downloading — all in one command. On a fresh start, it waits ~30 seconds for the scraper before proceeding.
 
@@ -51,7 +60,7 @@ Tokens: 1253  |  Bindings: 23  |  Active: 24  |  Waiting: 1  |  Disconnected: 5
 Proxies: Validated: 312  |  Cold: 8420  |  Prison: 87
 ```
 
-Go get coffee. It will finish on its own. The final file appears in the `data/` folder.
+Go get coffee. It will finish on its own. The final file appears in `data/downloads/<file-id>/output/`. Existing output is not overwritten. Old-format partial downloads and token caches are not reused. Set the environment variable `K2S_EXPECTED_SHA256` to a trusted publisher-provided digest if available. Without a trusted digest, the displayed SHA-256 is only a fingerprint, not proof of authenticity. TLS, strict range checks and host restrictions may reduce compatibility or speed; the original benchmark has not been verified for this hardened version.
 
 ### If It Gets Interrupted
 

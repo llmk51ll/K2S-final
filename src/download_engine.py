@@ -3,12 +3,10 @@ import time
 import threading
 import json
 import requests
-import urllib3
+from security import download_dir, checked_path, valid_service_url, valid_range_response, expected_sha256, hash_file
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 _DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data")
-BINDINGS_FILE = os.path.join(_DATA_DIR, "bindings.json")
 
 MIN_SPEED_KBPS = 10
 SPEED_CHECK_INTERVAL = 5
@@ -31,7 +29,15 @@ class DownloadEngine:
         self.engine = engine
         self.thread_count = thread_count
 
-        self.part_file = os.path.join(_DATA_DIR, state_manager.file_name + ".part")
+        root = download_dir(state_manager.file_id)
+        self.part_file = checked_path(root, "payload.part")
+        self.bindings_file = checked_path(root, "bindings.json")
+        output = root / "output"
+        if output.is_symlink():
+            raise ValueError("Symlink in output path")
+        output.mkdir(exist_ok=True)
+        self.final_path = checked_path(output, state_manager.file_name)
+        self.finalized = False
 
         # Token-IP binding
         self.ip_to_token = {}      # {ip: token_url}
@@ -52,11 +58,11 @@ class DownloadEngine:
     def _load_bindings(self):
         """Load bindings from disk. Returns set of bound token URLs."""
         bound_urls = set()
-        if not os.path.exists(BINDINGS_FILE):
+        if not os.path.exists(self.bindings_file):
             return bound_urls
 
         try:
-            with open(BINDINGS_FILE, "r") as f:
+            with open(self.bindings_file, "r") as f:
                 data = json.load(f)
 
             now = time.time()
@@ -65,7 +71,7 @@ class DownloadEngine:
                 url = info.get("url")
                 bound_time = info.get("bound_time", 0)
 
-                if not url:
+                if not valid_service_url(url):
                     continue
 
                 if now - bound_time >= TOKEN_EXPIRY:
@@ -110,12 +116,12 @@ class DownloadEngine:
                 "bound_time": self.binding_times.get(ip, 0)
             }
         try:
-            tmp = BINDINGS_FILE + ".tmp"
+            tmp = self.bindings_file + ".tmp"
             with open(tmp, "w") as f:
                 json.dump(data, f, indent=2)
             for attempt in range(3):
                 try:
-                    os.replace(tmp, BINDINGS_FILE)
+                    os.replace(tmp, self.bindings_file)
                     return
                 except PermissionError:
                     if attempt < 2:
@@ -141,9 +147,13 @@ class DownloadEngine:
         for url in bound_urls:
             self.state_manager.mark_token_dead(url)
 
-        # Pre-allocate part file
+        # Pre-allocate part file. Never silently resume a missing or truncated file.
+        if os.path.lexists(self.final_path):
+            raise FileExistsError('Output already exists; move it before downloading again')
         file_size = self.state_manager.file_size
         if not os.path.exists(self.part_file) or os.path.getsize(self.part_file) != file_size:
+            if self.state_manager.get_progress_bytes() > 0:
+                raise ValueError("Saved progress has no matching partial file; remove the stale download directory")
             print(f"[Downloader] Pre-allocating {file_size / (1024 * 1024):.2f}MB...")
             with open(self.part_file, "wb") as f:
                 f.seek(file_size - 1)
@@ -385,7 +395,7 @@ class DownloadEngine:
         actual_start = start + resume_byte
         chunk_total = end - start
         proxy_dict = {"http": proxy_url, "https": proxy_url}
-        headers = {"Range": f"bytes={actual_start}-{end - 1}"}
+        headers = {"Range": f"bytes={actual_start}-{end - 1}", "Accept-Encoding": "identity"}
         bytes_written = resume_byte
         last_check_time = None
         last_check_bytes = resume_byte
@@ -397,15 +407,17 @@ class DownloadEngine:
         self._update_worker_state(worker_id, "connecting")
 
         r = None
+        if not valid_service_url(token):
+            return False, bytes_written, "409", False
         try:
             r = requests.get(token, headers=headers, proxies=proxy_dict,
-                             stream=True, verify=False,
+                             stream=True, verify=True, allow_redirects=False,
                              timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
 
             if r.status_code == 409:
                 return False, bytes_written, "409", False
 
-            if r.status_code not in (200, 206):
+            if not valid_range_response(r, actual_start, end, self.state_manager.file_size):
                 return False, bytes_written, None, False
 
             with open(self.part_file, "r+b") as f:
@@ -419,6 +431,9 @@ class DownloadEngine:
                         return False, bytes_written, "already_done", got_first_byte
 
                     if data:
+                        if len(data) > chunk_total - bytes_written:
+                            self.state_manager.update_chunk_progress(chunk_id, resume_byte)
+                            return False, resume_byte, None, got_first_byte
                         f.write(data)
                         bytes_written += len(data)
                         last_data_time = time.time()
@@ -438,7 +453,7 @@ class DownloadEngine:
 
                         progress_since_save += len(data)
                         if progress_since_save >= PROGRESS_UPDATE_BYTES:
-                            self.state_manager.update_chunk_progress(chunk_id, bytes_written)
+                            self.state_manager.update_chunk_progress(chunk_id, min(bytes_written, chunk_total - 1))
                             progress_since_save = 0
 
                         now = time.time()
@@ -467,7 +482,7 @@ class DownloadEngine:
                     if time.time() - last_data_time > STALE_DATA_TIMEOUT:
                         return False, bytes_written, None, got_first_byte
 
-            if bytes_written >= chunk_total:
+            if bytes_written == chunk_total:
                 return True, bytes_written, None, True
             else:
                 return False, bytes_written, None, got_first_byte
@@ -510,16 +525,24 @@ class DownloadEngine:
     # ════════════════ FINALIZE ════════════════
 
     def _finalize(self):
-        final_path = os.path.join(_DATA_DIR, self.state_manager.file_name)
-        if os.path.exists(self.part_file):
-            os.rename(self.part_file, final_path)
+        if os.path.getsize(self.part_file) != self.state_manager.file_size:
+            raise ValueError("Final file size mismatch")
+        digest = hash_file(self.part_file)
+        expected = expected_sha256()
+        if expected and digest != expected:
+            raise ValueError("SHA-256 mismatch; partial file retained")
+        if os.path.lexists(self.final_path):
+            raise FileExistsError("Output already exists")
+        os.rename(self.part_file, self.final_path)
+        self.finalized = True
+        print(f"[Downloader] SHA-256: {digest} (verified against expected hash: {bool(expected)})")
         self.state_manager.delete_state()
         with self.binding_lock:
             self.ip_to_token.clear()
             self.binding_times.clear()
-        if os.path.exists(BINDINGS_FILE):
+        if os.path.exists(self.bindings_file):
             try:
-                os.remove(BINDINGS_FILE)
+                os.remove(self.bindings_file)
             except Exception:
                 pass
         print(f"[Downloader] Finalized: {self.state_manager.file_name}")

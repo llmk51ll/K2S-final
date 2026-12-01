@@ -3,14 +3,12 @@ import os
 import time
 import re
 import requests
-import urllib3
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from proxy_engine import ProxyEngine
 from minter import Minter
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
 def get_file_name(file_id):
