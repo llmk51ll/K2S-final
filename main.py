@@ -2,17 +2,16 @@ import sys
 import os
 import json
 import time
-import subprocess
 import importlib
 
 # ── PATH SETUP ──
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
-REQUIREMENTS_FILE = os.path.join(DATA_DIR, ".requirements.json")
 sys.path.insert(0, os.path.join(BASE_DIR, "src"))
+from security import safe_file_id, safe_filename, valid_service_url, expected_sha256
 
 REQUIREMENTS = {
-    "requests":        {"import": "requests", "pip": "requests>=2.31.0"},
+    "requests":        {"import": "requests", "pip": "requests[socks]>=2.32.4,<3"},
     "rich":            {"import": "rich",     "pip": "rich>=13.0.0"},
     "Pillow":          {"import": "PIL",      "pip": "Pillow>=10.0.0"},
     "beautifulsoup4":  {"import": "bs4",      "pip": "beautifulsoup4"},
@@ -30,74 +29,15 @@ def get_version(import_name):
         return None
 
 
-def install_package(pip_name):
-    """Install a package via pip."""
-    print(f"    Installing {pip_name}...")
-    try:
-        subprocess.check_call(
-            [sys.executable, "-m", "pip", "install", pip_name],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
-        )
-        return True
-    except Exception as e:
-        print(f"    Failed: {e}")
-        return False
-
-
 def check_requirements():
-    """Check and install requirements. Returns True if all met."""
+    """Check imports only; never install packages automatically."""
     os.makedirs(DATA_DIR, exist_ok=True)
-
-    if os.path.exists(REQUIREMENTS_FILE):
-        try:
-            with open(REQUIREMENTS_FILE, "r") as f:
-                locked = json.load(f)
-            all_ok = True
-            for pkg_key, info in REQUIREMENTS.items():
-                version = get_version(info["import"])
-                if version is None:
-                    all_ok = False
-                    break
-            if all_ok:
-                print("  Requirements: OK (cached)")
-                return True
-        except:
-            pass
-
-    print("  Checking requirements...")
-    all_met = True
-    versions = {}
-    for pkg_key, info in REQUIREMENTS.items():
-        import_name = info["import"]
-        pip_name = info["pip"]
-        version = get_version(import_name)
-        if version:
-            print(f"    {pkg_key}: {version} ✅")
-            versions[pkg_key] = version
-        else:
-            print(f"    {pkg_key}: MISSING ❌")
-            if install_package(pip_name):
-                version = get_version(import_name)
-                if version:
-                    print(f"    {pkg_key}: {version} ✅ (installed)")
-                    versions[pkg_key] = version
-                else:
-                    print(f"    {pkg_key}: FAILED ❌")
-                    all_met = False
-            else:
-                all_met = False
-
-    if all_met:
-        with open(REQUIREMENTS_FILE, "w") as f:
-            json.dump(versions, f, indent=2)
-        print("  Requirements: All met. Lock file saved.")
-    else:
-        print("  Requirements: Some failed. Install manually:")
-        for pkg_key, info in REQUIREMENTS.items():
-            print(f"    pip install {info['pip']}")
-
-    return all_met
+    missing = [key for key, info in REQUIREMENTS.items() if get_version(info["import"]) is None]
+    if missing:
+        print("Missing dependencies:", ", ".join(missing))
+        print("Install explicitly in a virtual environment: python -m pip install -r requirements.txt")
+        return False
+    return True
 
 
 # ════════════════ FILE INFO ════════════════
@@ -106,10 +46,13 @@ def get_file_info(file_id):
     """Fetch file name and size from K2S."""
     import requests
     try:
-        r = requests.post("https://k2s.cc/api/v2/getFilesInfo", json={"ids": [file_id]}, timeout=10)
+        r = requests.post("https://k2s.cc/api/v2/getFilesInfo", json={"ids": [file_id]}, timeout=10, verify=True, allow_redirects=False)
         if r.status_code == 200:
             info = r.json()['files'][0]
-            return info['name'], int(info['size'])
+            name, size = safe_filename(info['name']), int(info['size'])
+            if size <= 0:
+                raise ValueError('Invalid file size')
+            return name, size
     except Exception as e:
         print(f"  Error fetching file info: {e}")
     return None, None
@@ -119,7 +62,7 @@ def get_file_info(file_id):
 
 def check_cached_tokens(file_id):
     """Check how many cached tokens exist for this file."""
-    token_file = os.path.join(DATA_DIR, "tokens.json")
+    token_file = os.path.join(DATA_DIR, "tokens-v2.json")
     if not os.path.exists(token_file):
         return 0
     try:
@@ -127,7 +70,7 @@ def check_cached_tokens(file_id):
             data = json.load(f)
         if file_id in data:
             now = time.time()
-            return sum(1 for t in data[file_id]['tokens'] if now < t.get('expiry', 0))
+            return sum(1 for t in data[file_id]['tokens'] if now < t.get('expiry', 0) and valid_service_url(t.get('url')))
     except:
         pass
     return 0
@@ -135,7 +78,7 @@ def check_cached_tokens(file_id):
 
 def load_cached_tokens(file_id):
     """Load cached token URLs for this file."""
-    token_file = os.path.join(DATA_DIR, "tokens.json")
+    token_file = os.path.join(DATA_DIR, "tokens-v2.json")
     if not os.path.exists(token_file):
         return []
     try:
@@ -143,7 +86,7 @@ def load_cached_tokens(file_id):
             data = json.load(f)
         if file_id in data:
             now = time.time()
-            return [t['url'] for t in data[file_id]['tokens'] if now < t.get('expiry', 0)]
+            return [t['url'] for t in data[file_id]['tokens'] if now < t.get('expiry', 0) and valid_service_url(t.get('url'))]
     except:
         pass
     return []
@@ -161,8 +104,6 @@ def format_time(seconds):
 
 
 def format_dashboard(dl_engine, proxy_engine, start_time):
-    import urllib3
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
     stats = dl_engine.get_full_stats()
     workers = stats["workers"]
@@ -268,8 +209,6 @@ def main():
 
     # Import after requirements confirmed
     import requests
-    import urllib3
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
     from proxy_engine import ProxyEngine
     from minter import Minter
@@ -278,11 +217,13 @@ def main():
 
     # ── STEP 2: FILE INFO ──
     print("[2/5] File info...")
-    file_id = input("  File ID: ")
+    file_id = input("  File ID: ").strip()
     if not file_id:
         print("  No file ID. Exiting.")
         return
 
+    safe_file_id(file_id)
+    expected_sha256()
     file_name, file_size = get_file_info(file_id)
     if not file_name:
         print("  Could not fetch file info. Check file ID.")
@@ -297,14 +238,18 @@ def main():
     print("[3/5] Checking proxies...")
     engine = ProxyEngine()
     engine.start()
-    time.sleep(2)
+    for _ in range(30):
+        proxy_stats = engine.get_stats()
+        if proxy_stats['validated'] + proxy_stats['cold'] > 0:
+            break
+        time.sleep(1)
 
     proxy_stats = engine.get_stats()
     validated = proxy_stats['validated']
     cold = proxy_stats['cold']
 
     if validated + cold == 0:
-        print("  No proxies found. Run tests/fresh_proxies.py first.")
+        print("  No proxies found. Try again later; no proxy has been discovered.")
         engine.stop()
         input("\n  Press Enter to exit.")
         return
@@ -345,7 +290,7 @@ def main():
     thread_count = 75
 
     state = StateManager()
-    if state.load_state(file_name):
+    if state.load_state(file_name, file_id, file_size):
         completed, total = state.get_progress_chunks()
         print(f"  Resuming from {completed}/{total} chunks")
     else:
@@ -378,9 +323,9 @@ def main():
         print(format_dashboard(dl, engine, start_time))
         sys.stdout.flush()
 
-        if state.is_download_complete():
+        if dl.finalized:
             elapsed = time.time() - start_time
-            print(f"\n  ✅ Download complete! File: {file_name}  |  Time: {format_time(elapsed)}")
+            print(f"\n  ✅ Download complete! File: {dl.final_path}  |  Time: {format_time(elapsed)}")
         else:
             print(f"\n  Download stopped. Progress saved. Run again to resume.")
 

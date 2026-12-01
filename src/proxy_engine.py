@@ -4,6 +4,7 @@ import threading
 import heapq
 import os
 import ipaddress
+from security import valid_proxy_url
 import json
 from collections import deque
 from bs4 import BeautifulSoup
@@ -113,7 +114,7 @@ HTML_SOURCES = {
 def is_valid_public_ip(ip_str: str) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str)
-        return not (ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_multicast)
+        return ip.version == 4 and ip.is_global and not ip.is_multicast
     except ValueError:
         return False
 
@@ -286,7 +287,7 @@ class ProxyEngine:
         proxies = {"http": url, "https": url}
         start = time.time()
         try:
-            r = requests.head(K2S_URL, proxies=proxies, timeout=K2S_TIMEOUT, verify=False)
+            r = requests.head(K2S_URL, proxies=proxies, timeout=K2S_TIMEOUT, verify=True)
             elapsed = time.time() - start
             if r.status_code in (200, 301, 302):
                 return True, round(elapsed, 3)
@@ -472,7 +473,7 @@ class ProxyEngine:
                 with open(conn_path, "r") as f:
                     for line in f:
                         line = line.strip()
-                        if "://" not in line:
+                        if not valid_proxy_url(line):
                             continue
                         proto, rest = line.split("://", 1)
                         if ":" not in rest:
@@ -492,7 +493,7 @@ class ProxyEngine:
                 with open(unconn_path, "r") as f:
                     for line in f:
                         line = line.strip()
-                        if "://" not in line:
+                        if not valid_proxy_url(line):
                             continue
                         proto, rest = line.split("://", 1)
                         if ":" not in rest:
@@ -544,8 +545,6 @@ class ProxyEngine:
 #══════════════════════════════════════════════════ CONSOLE ENTRY ═════════════════════════════════════════════════
 
 if __name__ == "__main__":
-    import urllib3
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     engine = ProxyEngine()
     engine.start()
     try:

@@ -2,6 +2,7 @@ import json
 import os
 import threading
 import time
+from security import download_dir, checked_path, safe_filename, safe_file_id, valid_service_url
 
 _DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data")
 
@@ -36,12 +37,14 @@ class StateManager:
         """Create fresh state for a new download."""
         os.makedirs(_DATA_DIR, exist_ok=True)
 
-        self.file_id = file_id
-        self.file_name = file_name
+        self.file_id = safe_file_id(file_id)
+        self.file_name = safe_filename(file_name)
+        if file_size <= 0 or chunk_size <= 0:
+            raise ValueError('Invalid download size')
         self.file_size = file_size
         self.chunk_size = chunk_size
         self.total_chunks = (file_size + chunk_size - 1) // chunk_size
-        self.state_file = os.path.join(_DATA_DIR, file_name + ".state.json")
+        self.state_file = checked_path(download_dir(file_id), "state.json")
 
         self.completed_chunks = set()
         self.active_chunks = {}
@@ -50,10 +53,10 @@ class StateManager:
         self.available_tokens = []
         self.checked_out_tokens = []
 
-    def load_state(self, file_name):
+    def load_state(self, file_name, file_id, file_size):
         """Load existing state. Returns True if state found and loaded."""
         os.makedirs(_DATA_DIR, exist_ok=True)
-        self.state_file = os.path.join(_DATA_DIR, file_name + ".state.json")
+        self.state_file = checked_path(download_dir(file_id), "state.json")
 
         if not os.path.exists(self.state_file):
             return False
@@ -62,22 +65,34 @@ class StateManager:
             with open(self.state_file, "r") as f:
                 data = json.load(f)
 
+            if (data.get("file_id"), data.get("file_name"), data.get("file_size")) != (file_id, safe_filename(file_name), file_size):
+                return False
             self.file_id = data.get("file_id")
             self.file_name = data.get("file_name")
             self.file_size = data.get("file_size", 0)
             self.chunk_size = data.get("chunk_size", 0)
             self.total_chunks = data.get("total_chunks", 0)
+            if self.chunk_size <= 0 or self.total_chunks != (file_size + self.chunk_size - 1) // self.chunk_size:
+                return False
 
             self.completed_chunks = set(data.get("completed_chunks", []))
             self.active_chunks = {int(k): v for k, v in data.get("active_chunks", {}).items()}
             self.chunk_taken_count = {int(k): v for k, v in data.get("chunk_taken_count", {}).items()}
+            if not all(isinstance(c, int) and 0 <= c < self.total_chunks for c in self.completed_chunks):
+                return False
+            for c, n in self.active_chunks.items():
+                if not 0 <= c < self.total_chunks or c in self.completed_chunks or not isinstance(n, int):
+                    return False
+                start, end = self.get_chunk_offset(c)
+                if not 0 <= n < end - start:
+                    return False
 
             # Assigned chunks are lost on crash — they become available again
             self.assigned_chunks = set()
 
             pool = data.get("token_pool", {})
-            self.available_tokens = pool.get("available", [])
-            self.checked_out_tokens = pool.get("checked_out", [])
+            self.available_tokens = [u for u in pool.get("available", []) if valid_service_url(u)]
+            self.checked_out_tokens = [u for u in pool.get("checked_out", []) if valid_service_url(u)]
 
             # Checked out tokens are lost on crash. Return them to available.
             if self.checked_out_tokens:
@@ -134,7 +149,7 @@ class StateManager:
             # Build candidate list (not completed)
             candidates = {}
             for cid in range(self.total_chunks):
-                if cid not in self.completed_chunks:
+                if cid not in self.completed_chunks and cid not in self.assigned_chunks:
                     count = self.chunk_taken_count.get(cid, 0)
                     progress = self.active_chunks.get(cid, 0)
                     candidates[cid] = (count, progress)
@@ -219,7 +234,7 @@ class StateManager:
         """Add minted tokens to the pool."""
         with self.lock:
             for token in token_list:
-                if token not in self.available_tokens and token not in self.checked_out_tokens:
+                if valid_service_url(token) and token not in self.available_tokens and token not in self.checked_out_tokens:
                     self.available_tokens.append(token)
 
     def checkout_token(self):

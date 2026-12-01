@@ -4,6 +4,7 @@ import threading
 import queue
 import os
 import ipaddress
+from security import valid_proxy_url
 from bs4 import BeautifulSoup
 
 #══════════════════════════════════════════════════ SOURCES ═════════════════════════════════════════════════
@@ -104,7 +105,7 @@ def is_valid_public_ip(ip_str: str) -> bool:
     """Check if an IP is valid, public, and not loopback/reserved/multicast."""
     try:
         ip = ipaddress.ip_address(ip_str)
-        return not (ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_multicast)
+        return ip.version == 4 and ip.is_global and not ip.is_multicast
     except ValueError:
         return False
 
@@ -275,7 +276,7 @@ class ProxyTester:
     def _test(self, url):
         proxies = {"http": url, "https": url}
         try:
-            r = requests.head(K2S_URL, proxies=proxies, timeout=K2S_TIMEOUT, verify=False)
+            r = requests.head(K2S_URL, proxies=proxies, timeout=K2S_TIMEOUT, verify=True)
             # 403 EXCLUDED - K2S banned/geo-blocked IPs are not "working"
             if r.status_code in (200, 301, 302):
                 return True
@@ -355,9 +356,7 @@ class ProxyTester:
 #═════════════════════════════════════════════════ MAIN ═════════════════════════════════════════════════
 
 if __name__ == "__main__":
-    import urllib3
 
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
     os.makedirs("data", exist_ok=True)
 

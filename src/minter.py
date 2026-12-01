@@ -5,12 +5,13 @@ import json
 import os
 import subprocess
 import platform
-import urllib3
+from security import valid_service_url
+from io import BytesIO
+from PIL import Image
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 _DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data")
-TOKEN_CACHE_FILE = os.path.join(_DATA_DIR, "tokens.json")
+TOKEN_CACHE_FILE = os.path.join(_DATA_DIR, "tokens-v2.json")
 COOLDOWN_FILE = os.path.join(_DATA_DIR, "minter_cooldowns.json")
 
 K2S_DOMAIN = "k2s.cc"
@@ -212,7 +213,7 @@ class Minter:
         """Count of alive, unchecked tokens."""
         with self._lock:
             now = time.time()
-            return sum(1 for t in self.tokens if now < t.get('expiry', 0))
+            return sum(1 for t in self.tokens if now < t.get('expiry', 0) and valid_service_url(t.get('url')))
 
     def get_status_text(self):
         if self.status == "Minting":
@@ -266,7 +267,7 @@ class Minter:
             if file_id in data:
                 token_objects = data[file_id].get('tokens', [])
                 now = time.time()
-                alive = [t for t in token_objects if now < t.get('expiry', 0)]
+                alive = [t for t in token_objects if now < t.get('expiry', 0) and valid_service_url(t.get('url'))]
                 if len(alive) < len(token_objects):
                     print(f"[Minter] Cleaned {len(token_objects) - len(alive)} expired tokens from cache.")
                     data[file_id]['tokens'] = alive
@@ -288,7 +289,7 @@ class Minter:
             except Exception:
                 pass
         now = time.time()
-        alive = [t for t in self.tokens if now < t.get('expiry', 0)]
+        alive = [t for t in self.tokens if now < t.get('expiry', 0) and valid_service_url(t.get('url'))]
         self.tokens = alive
         data[self.file_id] = {'tokens': alive}
         self._atomic_write(TOKEN_CACHE_FILE, data)
@@ -306,7 +307,7 @@ class Minter:
 
     def _get_captcha(self):
         try:
-            r = requests.post(f"{K2S_API}/requestCaptcha", proxies=None, timeout=10, verify=True,
+            r = requests.post(f"{K2S_API}/requestCaptcha", proxies=None, timeout=10, verify=True, allow_redirects=False,
                               headers=API_HEADERS)
             if r.status_code == 200:
                 d = r.json()
@@ -323,7 +324,7 @@ class Minter:
         }
         try:
             r = requests.post(f"{K2S_API}/getUrl", json=payload, proxies=proxy_dict, timeout=10,
-                              verify=False, headers=API_HEADERS)
+                              verify=True, allow_redirects=False, headers=API_HEADERS)
 
             # Parse JSON if possible
             try:
@@ -337,7 +338,7 @@ class Minter:
                 free_key = d.get('free_download_key')
                 # Direct URL returned
                 direct_url = d.get('url')
-                if direct_url and not free_key:
+                if valid_service_url(direct_url) and not free_key:
                     with self._lock:
                         self.tokens.append({
                             'url': direct_url,
@@ -390,11 +391,11 @@ class Minter:
                     try:
                         payload = {"file_id": file_id, "free_download_key": free_download_key}
                         r = requests.post(f"{K2S_API}/getUrl", json=payload, proxies=proxy_dict,
-                                          timeout=10, verify=False, headers=API_HEADERS)
+                                          timeout=10, verify=True, allow_redirects=False, headers=API_HEADERS)
                         if r.status_code == 200:
                             d = r.json()
                             url = d.get('url')
-                            if url:
+                            if valid_service_url(url):
                                 with self._lock:
                                     self.tokens.append({
                                         'url': url,
@@ -439,9 +440,20 @@ class Minter:
         try:
             os.makedirs(_DATA_DIR, exist_ok=True)
             filepath = os.path.join(_DATA_DIR, "captcha.jpeg")
-            r = requests.get(url, timeout=10, verify=True)
-            with open(filepath, "wb") as f:
-                f.write(r.content)
+            if not valid_service_url(url):
+                raise ValueError("Unexpected CAPTCHA host")
+            with requests.get(url, timeout=10, verify=True, allow_redirects=False, stream=True) as r:
+                if r.status_code != 200:
+                    raise ValueError("CAPTCHA request failed")
+                body = bytearray()
+                for block in r.iter_content(16384):
+                    body.extend(block)
+                    if len(body) > 1024 * 1024:
+                        raise ValueError("CAPTCHA image too large")
+            with Image.open(BytesIO(body)) as image:
+                if image.width * image.height > 1_000_000:
+                    raise ValueError("CAPTCHA image too large")
+                image.convert("RGB").save(filepath, "JPEG")
             if platform.system() == 'Windows':
                 os.startfile(filepath)
             elif platform.system() == 'Darwin':
